@@ -19,18 +19,13 @@ function routeByHosts(host) {
 		"ghcr": "ghcr.io",
 		"cloudsmith": "docker.cloudsmith.io",
 		"nvcr": "nvcr.io",
-        "docker": "registry-1.docker.io",
-		"n8n":"docker.n8n.io",
+		"budibase": "budibase.docker.scarf.sh",
 		// 测试环境
 		"test": "registry-1.docker.io",
 	};
 
-    // 如果主机在路由表中，返回对应的上游地址和 false (表示不是伪装页面)
-    // 否则，返回默认的 hub_host (在这里是 'registry-1.docker.io'，如果上面没改) 和 true
-    // 注意：这里应该有一个默认的 hub_host 变量，如果不由 routeByHosts 决定的话
-    let default_hub_host = 'registry-1.docker.io'; // 确保有一个默认值
-    if (host in routes) return [routes[host], false]; 
-    else return [default_hub_host, true]; // 或者你希望的默认行为
+	if (host in routes) return [routes[host], false];
+	else return [hub_host, true];
 }
 
 /** @type {RequestInit} */
@@ -64,50 +59,9 @@ function newUrl(urlStr, base) {
 		console.log(`Constructing new URL object with path ${urlStr} and base ${base}`);
 		return new URL(urlStr, base); // 尝试构造新的URL对象
 	} catch (err) {
-		console.error(`Error constructing URL: ${err}, path: ${urlStr}, base: ${base}`);
-		return null // 构造失败返回null以便调用者处理
+		console.error(err);
+		return null // 构造失败返回null
 	}
-}
-
-/**
- * 统一处理将要返回给客户端的响应头
- * @param {Headers} originalUpstreamHeaders - 从上游服务器获取的原始头
- * @param {string} clientFacingWorkerHostname - 当前 Worker 的公开主机名
- * @param {string} upstreamAuthHostToRewrite - 需要被重写的上游认证主机
- */
-function finalizeHeadersForClient(originalUpstreamHeaders, clientFacingWorkerHostname, upstreamAuthHostToRewrite) {
-	const newHeaders = new Headers(originalUpstreamHeaders);
-	const clientFacingWorkerUrl = `https://${clientFacingWorkerHostname}`;
-
-	// 重写 Www-Authenticate 头
-	const wwwAuthHeader = newHeaders.get("Www-Authenticate");
-	if (wwwAuthHeader) {
-		const realmRegex = /(realm=")([^"]+)(")/i;
-		const realmMatch = wwwAuthHeader.match(realmRegex);
-		if (realmMatch && realmMatch[1] && realmMatch[2] && realmMatch[3]) {
-			const originalRealmUrl = realmMatch[2];
-			if (originalRealmUrl.toLowerCase().startsWith(upstreamAuthHostToRewrite.toLowerCase())) {
-				const pathAfterHost = originalRealmUrl.substring(upstreamAuthHostToRewrite.length);
-				const newRealmUrl = clientFacingWorkerUrl + pathAfterHost;
-				const modifiedAuthHeader = wwwAuthHeader.replace(originalRealmUrl, newRealmUrl);
-				newHeaders.set("Www-Authenticate", modifiedAuthHeader);
-				console.log(`Rewrote Www-Authenticate realm from "${originalRealmUrl}" to "${newRealmUrl}"`);
-			}
-		}
-	}
-
-	// 设置通用的 CORS 和其他安全相关的头
-	newHeaders.set('access-control-expose-headers', '*');
-	newHeaders.set('access-control-allow-origin', '*');
-	newHeaders.delete('content-security-policy');
-	newHeaders.delete('content-security-policy-report-only');
-	newHeaders.delete('clear-site-data');
-	
-	if (!newHeaders.has('Cache-Control')) {
-		newHeaders.set('Cache-Control', 'max-age=1500');
-	}
-
-	return newHeaders;
 }
 
 async function nginx() {
@@ -459,197 +413,276 @@ async function searchInterface() {
 
 export default {
 	async fetch(request, env, ctx) {
-		const requestUrlObject = new URL(request.url);
-		const clientFacingWorkerHostname = requestUrlObject.hostname; // Worker 的主机名
+		const getReqHeader = (key) => request.headers.get(key); // 获取请求头
 
-		const getReqHeader = (key) => request.headers.get(key);
-
-		let hub_host_for_upstream; // 将用于请求上游的实际主机名
-		let shouldServeFakePage = false; // 是否显示伪装页面
-
-		const nsParam = requestUrlObject.searchParams.get('ns');
-		const hubhostParam = requestUrlObject.searchParams.get('hubhost');
-		// 路由主机名决定用哪个参数，或者 worker 自身的主机名
-		const hostnameForRoutingLogic = hubhostParam || clientFacingWorkerHostname; 
-		const hostTopForRouting = hostnameForRoutingLogic.split('.')[0];
-
-		if (nsParam) {
-			hub_host_for_upstream = (nsParam === 'docker.io') ? 'registry-1.docker.io' : nsParam;
-			// ns 参数存在时，通常不显示伪装页面，除非特定 ns 需要
-		} else {
-			const routeInfo = routeByHosts(hostTopForRouting);
-			hub_host_for_upstream = routeInfo[0];
-			shouldServeFakePage = routeInfo[1];
-		}
-		console.log(`Worker: ${clientFacingWorkerHostname}, Routing based on: ${hostTopForRouting}, Upstream target: ${hub_host_for_upstream}, Serve fake page: ${shouldServeFakePage}`);
-
-		// 伪装页面/爬虫处理
+		let url = new URL(request.url); // 解析请求URL
 		const userAgentHeader = request.headers.get('User-Agent');
 		const userAgent = userAgentHeader ? userAgentHeader.toLowerCase() : "null";
 		if (env.UA) 屏蔽爬虫UA = 屏蔽爬虫UA.concat(await ADD(env.UA));
+		const workers_url = `https://${url.hostname}`;
 
+		// 获取请求参数中的 ns
+		const ns = url.searchParams.get('ns');
+		const hostname = url.searchParams.get('hubhost') || url.hostname;
+		const hostTop = hostname.split('.')[0]; // 获取主机名的第一部分
+
+		let checkHost; // 在这里定义 checkHost 变量
+		// 如果存在 ns 参数，优先使用它来确定 hub_host
+		if (ns) {
+			if (ns === 'docker.io') {
+				hub_host = 'registry-1.docker.io'; // 设置上游地址为 registry-1.docker.io
+			} else {
+				hub_host = ns; // 直接使用 ns 作为 hub_host
+			}
+		} else {
+			checkHost = routeByHosts(hostTop);
+			hub_host = checkHost[0]; // 获取上游地址
+		}
+
+		const fakePage = checkHost ? checkHost[1] : false; // 确保 fakePage 不为 undefined
+		console.log(`域名头部: ${hostTop} 反代地址: ${hub_host} searchInterface: ${fakePage}`);
+		// 更改请求的主机名
+		url.hostname = hub_host;
+		const hubParams = ['/v1/search', '/v1/repositories'];
 		if (屏蔽爬虫UA.some(fxxk => userAgent.includes(fxxk)) && 屏蔽爬虫UA.length > 0) {
-			return new Response(await nginx(), { headers: { 'Content-Type': 'text/html; charset=UTF-8' }});
-		}
-		
-		// 浏览器访问首页时的处理
-		const hubParamsForBrowser = ['/v1/search', '/v1/repositories'];
-		if ((userAgent && userAgent.includes('mozilla')) || hubParamsForBrowser.some(param => requestUrlObject.pathname.includes(param))) {
-			if (requestUrlObject.pathname === '/') {
-				if (env.URL302) return Response.redirect(env.URL302, 302);
-				if (env.URL) {
-					if (env.URL.toLowerCase() === 'nginx') return new Response(await nginx(), { headers: { 'Content-Type': 'text/html; charset=UTF-8' }});
-					return fetch(new Request(env.URL, request));
+			// 首页改成一个nginx伪装页
+			return new Response(await nginx(), {
+				headers: {
+					'Content-Type': 'text/html; charset=UTF-8',
+				},
+			});
+		} else if ((userAgent && userAgent.includes('mozilla')) || hubParams.some(param => url.pathname.includes(param))) {
+			if (url.pathname == '/') {
+				if (env.URL302) {
+					return Response.redirect(env.URL302, 302);
+				} else if (env.URL) {
+					if (env.URL.toLowerCase() == 'nginx') {
+						//首页改成一个nginx伪装页
+						return new Response(await nginx(), {
+							headers: {
+								'Content-Type': 'text/html; charset=UTF-8',
+							},
+						});
+					} else return fetch(new Request(env.URL, request));
+				} else	{
+					if (fakePage) return new Response(await searchInterface(), {
+						headers: {
+							'Content-Type': 'text/html; charset=UTF-8',
+						},
+					});
 				}
-				if (shouldServeFakePage) return new Response(await searchInterface(), { headers: { 'Content-Type': 'text/html; charset=UTF-8' }});
 			} else {
-				// 处理浏览器API请求
-				let browserApiTargetUrl = new URL(requestUrlObject);
-				if (requestUrlObject.pathname.startsWith('/v1/')) {
-					browserApiTargetUrl.hostname = 'index.docker.io';
-				} else if (shouldServeFakePage) {
-					browserApiTargetUrl.hostname = 'hub.docker.com';
+				// 新增逻辑：/v1/ 路径特殊处理
+				if (url.pathname.startsWith('/v1/')) {
+					url.hostname = 'index.docker.io';
+				} else if (fakePage) {
+					url.hostname = 'hub.docker.com';
 				}
-				if (requestUrlObject.searchParams.get('q')?.includes('library/') && requestUrlObject.searchParams.get('q') != 'library/') {
-					const search = requestUrlObject.searchParams.get('q');
-					browserApiTargetUrl.searchParams.set('q', search.replace('library/', ''));
+				if (url.searchParams.get('q')?.includes('library/') && url.searchParams.get('q') != 'library/') {
+					const search = url.searchParams.get('q');
+					url.searchParams.set('q', search.replace('library/', ''));
 				}
-				return fetch(new Request(browserApiTargetUrl, request));
+				const newRequest = new Request(url, request);
+				return fetch(newRequest);
 			}
 		}
 
-		// 处理 token 请求 (发往 worker 的 /token 路径)
-		if (requestUrlObject.pathname.includes('/token')) {
-			const tokenServiceUrl = new URL(auth_url);
-			let actualTokenProviderUrl = `${auth_url}${requestUrlObject.pathname.substring('/token'.length)}${requestUrlObject.search}`;
-			// 确保 /token 被正确拼接
-			if (!requestUrlObject.pathname.startsWith('/token/')) {
-				actualTokenProviderUrl = `${auth_url}/token${requestUrlObject.search}`;
-			} else {
-				actualTokenProviderUrl = `${auth_url}${requestUrlObject.pathname.substring('/token'.length)}${requestUrlObject.search}`;
+		// 修改包含 %2F 和 %3A 的请求
+		if (!/%2F/.test(url.search) && /%3A/.test(url.toString())) {
+			let modifiedUrl = url.toString().replace(/%3A(?=.*?&)/, '%3Alibrary%2F');
+			url = new URL(modifiedUrl);
+			console.log(`handle_url: ${url}`);
+		}
+
+		// 处理token请求
+		if (url.pathname.includes('/token')) {
+			let token_parameter = {
+				headers: {
+					'Host': 'auth.docker.io',
+					'User-Agent': getReqHeader("User-Agent"),
+					'Accept': getReqHeader("Accept"),
+					'Accept-Language': getReqHeader("Accept-Language"),
+					'Accept-Encoding': getReqHeader("Accept-Encoding"),
+					'Connection': 'keep-alive',
+					'Cache-Control': 'max-age=0'
+				}
+			};
+			let token_url = auth_url + url.pathname + url.search;
+			return fetch(new Request(token_url, request), token_parameter);
+		}
+
+		// 修改 /v2/ 请求路径
+		if (hub_host == 'registry-1.docker.io' && /^\/v2\/[^/]+\/[^/]+\/[^/]+$/.test(url.pathname) && !/^\/v2\/library/.test(url.pathname)) {
+			//url.pathname = url.pathname.replace(/\/v2\//, '/v2/library/');
+			url.pathname = '/v2/library/' + url.pathname.split('/v2/')[1];
+			console.log(`modified_url: ${url.pathname}`);
+		}
+
+		// 新增：/v2/、/manifests/、/blobs/、/tags/ 先获取token再请求
+		if (
+			url.pathname.startsWith('/v2/') &&
+			(
+				url.pathname.includes('/manifests/') ||
+				url.pathname.includes('/blobs/') ||
+				url.pathname.includes('/tags/')
+				|| url.pathname.endsWith('/tags/list')
+			)
+		) {
+			// 提取镜像名
+			let repo = '';
+			const v2Match = url.pathname.match(/^\/v2\/(.+?)(?:\/(manifests|blobs|tags)\/)/);
+			if (v2Match) {
+				repo = v2Match[1];
 			}
-
-			console.log(`[TokenHandler] Client requested token from Worker. Forwarding to actual provider: ${actualTokenProviderUrl}`);
-			const tokenRequestHeaders = new Headers(request.headers);
-			tokenRequestHeaders.set('Host', tokenServiceUrl.hostname);
-
-			const tokenResponse = await fetch(new Request(actualTokenProviderUrl, new Request(request, { headers: tokenRequestHeaders })));
-			const finalTokenResponseHeaders = finalizeHeadersForClient(tokenResponse.headers, clientFacingWorkerHostname, auth_url);
-			return new Response(tokenResponse.body, { status: tokenResponse.status, headers: finalTokenResponseHeaders });
+			if (repo) {
+				const tokenUrl = `${auth_url}/token?service=registry.docker.io&scope=repository:${repo}:pull`;
+				const tokenRes = await fetch(tokenUrl, {
+					headers: {
+						'User-Agent': getReqHeader("User-Agent"),
+						'Accept': getReqHeader("Accept"),
+						'Accept-Language': getReqHeader("Accept-Language"),
+						'Accept-Encoding': getReqHeader("Accept-Encoding"),
+						'Connection': 'keep-alive',
+						'Cache-Control': 'max-age=0'
+					}
+				});
+				const tokenData = await tokenRes.json();
+				const token = tokenData.token;
+				let parameter = {
+					headers: {
+						'Host': hub_host,
+						'User-Agent': getReqHeader("User-Agent"),
+						'Accept': getReqHeader("Accept"),
+						'Accept-Language': getReqHeader("Accept-Language"),
+						'Accept-Encoding': getReqHeader("Accept-Encoding"),
+						'Connection': 'keep-alive',
+						'Cache-Control': 'max-age=0',
+						'Authorization': `Bearer ${token}`
+					},
+					cacheTtl: 3600
+				};
+				if (request.headers.has("X-Amz-Content-Sha256")) {
+					parameter.headers['X-Amz-Content-Sha256'] = getReqHeader("X-Amz-Content-Sha256");
+				}
+				let original_response = await fetch(new Request(url, request), parameter);
+				let original_response_clone = original_response.clone();
+				let original_text = original_response_clone.body;
+				let response_headers = original_response.headers;
+				let new_response_headers = new Headers(response_headers);
+				let status = original_response.status;
+				if (new_response_headers.get("Www-Authenticate")) {
+					let auth = new_response_headers.get("Www-Authenticate");
+					let re = new RegExp(auth_url, 'g');
+					new_response_headers.set("Www-Authenticate", response_headers.get("Www-Authenticate").replace(re, workers_url));
+				}
+				if (new_response_headers.get("Location")) {
+					const location = new_response_headers.get("Location");
+					console.info(`Found redirection location, redirecting to ${location}`);
+					return httpHandler(request, location, hub_host);
+				}
+				let response = new Response(original_text, {
+					status,
+					headers: new_response_headers
+				});
+				return response;
+			}
 		}
 
-		// 准备发往上游的请求
-		let upstreamTargetUrl = new URL(requestUrlObject);
-		upstreamTargetUrl.hostname = hub_host_for_upstream;
-
-		// 修改包含 %2F 和 %3A 的请求 (latest.js的修复)
-		if (!/%2F/.test(upstreamTargetUrl.search) && /%3A/.test(upstreamTargetUrl.toString())) {
-			let modifiedUrl = upstreamTargetUrl.toString().replace(/%3A(?=.*?&)/, '%3Alibrary%2F');
-			upstreamTargetUrl = new URL(modifiedUrl);
-			console.log(`handle_url: ${upstreamTargetUrl}`);
-		}
-
-		// Docker Hub 特有的路径修改 (/v2/library/...) (latest.js的修复)
-		if (hub_host_for_upstream === 'registry-1.docker.io' && 
-			/^\/v2\/[^/]+\/[^/]+\/[^/]+$/.test(upstreamTargetUrl.pathname) && 
-			!/^\/v2\/library/.test(upstreamTargetUrl.pathname)) {
-			upstreamTargetUrl.pathname = '/v2/library/' + upstreamTargetUrl.pathname.substring('/v2/'.length);
-			console.log(`[PathRewrite] Modified path for Docker Hub: ${upstreamTargetUrl.pathname}`);
-		}
-		
-		const upstreamRequestHeaders = new Headers(request.headers);
-		upstreamRequestHeaders.set('Host', hub_host_for_upstream);
+		// 构造请求参数
+		let parameter = {
+			headers: {
+				'Host': hub_host,
+				'User-Agent': getReqHeader("User-Agent"),
+				'Accept': getReqHeader("Accept"),
+				'Accept-Language': getReqHeader("Accept-Language"),
+				'Accept-Encoding': getReqHeader("Accept-Encoding"),
+				'Connection': 'keep-alive',
+				'Cache-Control': 'max-age=0'
+			},
+			cacheTtl: 3600 // 缓存时间
+		};
 
 		// 添加Authorization头
 		if (request.headers.has("Authorization")) {
-			upstreamRequestHeaders.set('Authorization', getReqHeader("Authorization"));
+			parameter.headers.Authorization = getReqHeader("Authorization");
 		}
 
 		// 添加可能存在字段X-Amz-Content-Sha256
 		if (request.headers.has("X-Amz-Content-Sha256")) {
-			upstreamRequestHeaders.set('X-Amz-Content-Sha256', getReqHeader("X-Amz-Content-Sha256"));
+			parameter.headers['X-Amz-Content-Sha256'] = getReqHeader("X-Amz-Content-Sha256");
 		}
 
-		const upstreamRequest = new Request(upstreamTargetUrl.toString(), new Request(request, { headers: upstreamRequestHeaders }));
-		
-		console.log(`[MainFetch] Forwarding request to upstream: ${upstreamRequest.url}`);
-		let upstreamResponse = await fetch(upstreamRequest);
+		// 发起请求并处理响应
+		let original_response = await fetch(new Request(url, request), parameter);
+		let original_response_clone = original_response.clone();
+		let original_text = original_response_clone.body;
+		let response_headers = original_response.headers;
+		let new_response_headers = new Headers(response_headers);
+		let status = original_response.status;
 
-		// 检查上游是否重定向
-		const locationFromUpstream = upstreamResponse.headers.get("Location");
-		if (locationFromUpstream && (upstreamResponse.status === 301 || upstreamResponse.status === 302 || upstreamResponse.status === 307 || upstreamResponse.status === 308)) {
-			console.log(`[MainFetch] Upstream ${hub_host_for_upstream} redirected to: ${locationFromUpstream}. Handling with httpHandler.`);
-			return httpHandler(request, locationFromUpstream, hub_host_for_upstream, clientFacingWorkerHostname, auth_url);
+		// 修改 Www-Authenticate 头
+		if (new_response_headers.get("Www-Authenticate")) {
+			let auth = new_response_headers.get("Www-Authenticate");
+			let re = new RegExp(auth_url, 'g');
+			new_response_headers.set("Www-Authenticate", response_headers.get("Www-Authenticate").replace(re, workers_url));
 		}
 
-		// 如果不是重定向，处理响应头并返回给客户端
-		console.log(`[MainFetch] Received response from upstream ${hub_host_for_upstream}. Status: ${upstreamResponse.status}. Finalizing headers.`);
-		const finalHeaders = finalizeHeadersForClient(upstreamResponse.headers, clientFacingWorkerHostname, auth_url);
-		return new Response(upstreamResponse.body, {
-			status: upstreamResponse.status,
-			headers: finalHeaders
+		// 处理重定向
+		if (new_response_headers.get("Location")) {
+			const location = new_response_headers.get("Location");
+			console.info(`Found redirection location, redirecting to ${location}`);
+			return httpHandler(request, location, hub_host);
+		}
+
+		// 返回修改后的响应
+		let response = new Response(original_text, {
+			status,
+			headers: new_response_headers
 		});
+		return response;
 	}
 };
 
 /**
- * 处理 HTTP 请求重定向的辅助函数
- * @param {Request} originalClientRequest - 原始的客户端请求对象
- * @param {string} locationUrlFromRedirect - 从上游 Location 头获取的 URL (可能是相对或绝对路径)
- * @param {string} hostThatIssuedRedirect - 发出重定向的上游主机名 (e.g., "docker.n8n.io")
- * @param {string} clientFacingWorkerHostname - 当前 Worker 的主机名
- * @param {string} globalAuthUrlToRewrite - 全局的认证URL主机部分 (e.g., "https://auth.docker.io")
+ * 处理HTTP请求
+ * @param {Request} req 请求对象
+ * @param {string} pathname 请求路径
+ * @param {string} baseHost 基地址
  */
-async function httpHandler(originalClientRequest, locationUrlFromRedirect, hostThatIssuedRedirect, clientFacingWorkerHostname, globalAuthUrlToRewrite) {
-	console.log(`[httpHandler] Processing redirect. Original client request: ${originalClientRequest.url}, Location: ${locationUrlFromRedirect}, Issued by: ${hostThatIssuedRedirect}`);
+function httpHandler(req, pathname, baseHost) {
+	const reqHdrRaw = req.headers;
 
-	if (originalClientRequest.method === 'OPTIONS' && originalClientRequest.headers.has('access-control-request-headers')) {
+	// 处理预检请求
+	if (req.method === 'OPTIONS' &&
+		reqHdrRaw.has('access-control-request-headers')
+	) {
 		return new Response(null, PREFLIGHT_INIT);
 	}
 
-	let targetUrlForNextHop;
-	try {
-		//尝试将 locationUrlFromRedirect 解析为绝对 URL
-		targetUrlForNextHop = new URL(locationUrlFromRedirect);
-	} catch (e) {
-		// 如果是相对路径，则基于发出重定向的主机来构建
-		targetUrlForNextHop = new URL(locationUrlFromRedirect, `https://${hostThatIssuedRedirect}`);
-	}
-	
-	const nextHopRequestHeaders = new Headers(originalClientRequest.headers);
-	nextHopRequestHeaders.set('Host', targetUrlForNextHop.hostname); // 设置 Host 为重定向目标的主机
-	// nextHopRequestHeaders.delete("Authorization"); // 根据原始逻辑删除 Authorization，S3 修复？
+	let rawLen = '';
 
-	// 使用原始请求的方法和主体，但使用新的 URL 和头
-	const nextHopRequest = new Request(targetUrlForNextHop.toString(), new Request(originalClientRequest, { headers: nextHopRequestHeaders }));
-	
-	if (nextHopRequest.headers.has("Authorization")) {
-		console.log(`[httpHandler] Forwarding to ${nextHopRequest.url} WITH Authorization header (token type: ${nextHopRequest.headers.get("Authorization").split(" ")[0]})`);
-	} else {
-		console.log(`[httpHandler] Forwarding to ${nextHopRequest.url} WITHOUT Authorization header.`);
-	}
-	const responseFromNextHop = await fetch(nextHopRequest);
+	const reqHdrNew = new Headers(reqHdrRaw);
 
-	// 再次检查是否又有重定向
-	const locationFromNextHop = responseFromNextHop.headers.get("Location");
-	if (locationFromNextHop && (responseFromNextHop.status === 301 || responseFromNextHop.status === 302 || responseFromNextHop.status === 307 || responseFromNextHop.status === 308)) {
-		console.log(`[httpHandler] Chained redirect from ${targetUrlForNextHop.hostname} to: ${locationFromNextHop}. Calling httpHandler again.`);
-		// 递归调用 httpHandler 处理新的重定向
-		// 注意：hostThatIssuedRedirect 现在是 targetUrlForNextHop.hostname
-		return httpHandler(originalClientRequest, locationFromNextHop, targetUrlForNextHop.hostname, clientFacingWorkerHostname, globalAuthUrlToRewrite);
-	}
-	
-	// 如果没有更多重定向，处理响应头并返回
-	console.log(`[httpHandler] Received response from redirected target ${targetUrlForNextHop.hostname}. Status: ${responseFromNextHop.status}. Finalizing headers.`);
-	const finalHeaders = finalizeHeadersForClient(responseFromNextHop.headers, clientFacingWorkerHostname, globalAuthUrlToRewrite);
-	return new Response(responseFromNextHop.body, {
-		status: responseFromNextHop.status,
-		headers: finalHeaders
-	});
+	reqHdrNew.delete("Authorization"); // 修复s3错误
+
+	const refer = reqHdrNew.get('referer');
+
+	let urlStr = pathname;
+
+	const urlObj = newUrl(urlStr, 'https://' + baseHost);
+
+	/** @type {RequestInit} */
+	const reqInit = {
+		method: req.method,
+		headers: reqHdrNew,
+		redirect: 'follow',
+		body: req.body
+	};
+	return proxy(urlObj, reqInit, rawLen);
 }
 
 /**
- * 代理请求（兼容性函数）
+ * 代理请求
  * @param {URL} urlObj URL对象
  * @param {RequestInit} reqInit 请求初始化对象
  * @param {string} rawLen 原始长度
