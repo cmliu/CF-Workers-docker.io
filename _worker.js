@@ -652,18 +652,22 @@ export default {
 function httpHandler(req, pathname, baseHost) {
 	const reqHdrRaw = req.headers;
 
-	// 处理预检请求
-	if (req.method === 'OPTIONS' &&
-		reqHdrRaw.has('access-control-request-headers')
-	) {
-		return new Response(null, PREFLIGHT_INIT);
-	}
+    // 处理预检请求
+    if (req.method === 'OPTIONS' && reqHdrRaw.has('access-control-request-headers')) {
+        return new Response(null, PREFLIGHT_INIT);
+    }
 
-	let rawLen = '';
+    let rawLen = '';
 
-	const reqHdrNew = new Headers(reqHdrRaw);
+    const reqHdrNew = new Headers(reqHdrRaw);
 
-	reqHdrNew.delete("Authorization"); // 修复s3错误
+    // 仅删除Authorization（保持原逻辑），但明确保留X-Amz-Content-Sha256
+    reqHdrNew.delete("Authorization"); 
+
+    // 确保X-Amz-Content-Sha256头被保留（如果原始请求有）
+    if (reqHdrRaw.has("X-Amz-Content-Sha256")) {
+        reqHdrNew.set("X-Amz-Content-Sha256", reqHdrRaw.get("X-Amz-Content-Sha256"));
+    }
 
 	const refer = reqHdrNew.get('referer');
 
